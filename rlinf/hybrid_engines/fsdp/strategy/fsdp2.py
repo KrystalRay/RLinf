@@ -215,8 +215,9 @@ class FSDP2Strategy(FSDPStrategyBase):
         """
         if not self.cfg.fsdp_config.enable_gradient_accumulation:
             return nullcontext()
-        if is_last_micro_batch:
-            model.set_requires_gradient_sync(True)
-        else:
-            model.set_requires_gradient_sync(False)
+        is_last = bool(is_last_micro_batch)
+        model.set_requires_gradient_sync(is_last)
+        model.set_is_last_backward(is_last)
+        if not self.cfg.fsdp_config.reshard_after_forward:
+            model.set_reshard_after_backward(is_last)
         return nullcontext()

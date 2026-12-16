@@ -955,6 +955,341 @@ class StreamedAdamW(torch.optim.AdamW):
         )
 
 
+_FUSED_ADAMW_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+)
+
+
+def _materialize_params(
+    params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
+) -> list[torch.Tensor] | list[dict[str, Any]]:
+    materialized: list[Any] = []
+    for item in params:
+        if isinstance(item, dict):
+            group = dict(item)
+            group_params = group.get("params")
+            if group_params is not None and not isinstance(group_params, torch.Tensor):
+                group["params"] = list(group_params)
+            materialized.append(group)
+        else:
+            materialized.append(item)
+    return materialized
+
+
+def _has_dtensor_param(
+    params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
+) -> bool:
+    for item in params:
+        if isinstance(item, dict):
+            group_params = item.get("params", ())
+            if isinstance(group_params, torch.Tensor):
+                if isinstance(group_params, DTensor):
+                    return True
+            else:
+                for param in group_params:
+                    if isinstance(param, DTensor):
+                        return True
+        elif isinstance(item, DTensor):
+            return True
+    return False
+
+
+class LocalShardAdamW(torch.optim.AdamW):
+    """AdamW updating FSDP2 ``DTensor`` parameters through their local shards.
+
+    ``torch.optim.AdamW`` treats ``DTensor`` as unsupported by its fused/foreach
+    multi-tensor paths and falls back to the single-tensor loop, issuing one
+    kernel and device-to-host step read per parameter. This subclass keeps
+    ``DTensor`` optimizer states intact for distributed checkpointing while
+    executing ``torch._fused_adamw_`` (on CUDA when ``fused=True``) or
+    ``torch._foreach_*`` kernels directly on the local shards.
+    """
+
+    def __init__(
+        self,
+        params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
+        lr: float = 1e-3,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 1e-2,
+        amsgrad: bool = False,
+        *,
+        maximize: bool = False,
+        fused: bool = False,
+    ) -> None:
+        super().__init__(
+            params,
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            amsgrad=amsgrad,
+            maximize=maximize,
+            fused=False,
+        )
+        self._prefer_fused = bool(fused)
+
+    @torch.no_grad()
+    def step(
+        self, closure: Callable[[], torch.Tensor] | None = None
+    ) -> torch.Tensor | None:
+        if any(
+            group.get("amsgrad", False) or any(p.is_complex() for p in group["params"])
+            for group in self.param_groups
+        ):
+            parent_step = torch.optim.AdamW.step
+            if parent_step.__dict__.get("hooked", False):
+                parent_step = parent_step.__wrapped__
+            return parent_step(self, closure=closure)
+
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            for param in group["params"]:
+                if param.grad is not None and param.grad.is_sparse:
+                    raise RuntimeError(
+                        "LocalShardAdamW does not support sparse gradients"
+                    )
+
+        for group in self.param_groups:
+            params = [p for p in group["params"] if p.grad is not None]
+            if not params:
+                continue
+
+            lr = float(group["lr"])
+            beta1, beta2 = group["betas"]
+            eps = float(group["eps"])
+            weight_decay = float(group["weight_decay"])
+            maximize = bool(group.get("maximize", False))
+
+            buckets: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+            for param in params:
+                local_param = to_local_if_dtensor(param)
+                if local_param.numel() == 0:
+                    step_device = (
+                        local_param.device
+                        if (
+                            self._prefer_fused
+                            and local_param.device.type == "cuda"
+                            and local_param.dtype in _FUSED_ADAMW_DTYPES
+                        )
+                        else torch.device("cpu")
+                    )
+                    self._step_empty_param(param, step_device=step_device)
+                    continue
+                buckets.setdefault((local_param.device, local_param.dtype), []).append(
+                    param
+                )
+
+            for (device, dtype), bucket_params in buckets.items():
+                use_fused = (
+                    self._prefer_fused
+                    and device.type == "cuda"
+                    and dtype in _FUSED_ADAMW_DTYPES
+                )
+                if use_fused:
+                    self._step_fused_bucket(
+                        bucket_params,
+                        device=device,
+                        dtype=dtype,
+                        lr=lr,
+                        beta1=float(beta1),
+                        beta2=float(beta2),
+                        eps=eps,
+                        weight_decay=weight_decay,
+                        maximize=maximize,
+                    )
+                else:
+                    self._step_foreach_bucket(
+                        bucket_params,
+                        dtype=dtype,
+                        lr=lr,
+                        beta1=float(beta1),
+                        beta2=float(beta2),
+                        eps=eps,
+                        weight_decay=weight_decay,
+                        maximize=maximize,
+                    )
+
+        return loss
+
+    def _step_empty_param(
+        self, param: torch.Tensor, *, step_device: torch.device
+    ) -> None:
+        """Keep optimizer state populated on ranks with empty uneven shards."""
+        state = self.state[param]
+        if not state:
+            state["step"] = torch.zeros((), dtype=torch.float32, device=step_device)
+            state["exp_avg"] = torch.zeros_like(param)
+            state["exp_avg_sq"] = torch.zeros_like(param)
+        step_tensor = state["step"]
+        if (
+            not torch.is_tensor(step_tensor)
+            or step_tensor.device != step_device
+            or step_tensor.dtype != torch.float32
+        ):
+            step_tensor = torch.as_tensor(
+                step_tensor, dtype=torch.float32, device=step_device
+            ).reshape(())
+            state["step"] = step_tensor
+        step_tensor.add_(1.0)
+
+    def _step_fused_bucket(
+        self,
+        params: list[torch.Tensor],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        lr: float,
+        beta1: float,
+        beta2: float,
+        eps: float,
+        weight_decay: float,
+        maximize: bool,
+    ) -> None:
+        local_params: list[torch.Tensor] = []
+        local_grads: list[torch.Tensor] = []
+        local_exp_avgs: list[torch.Tensor] = []
+        local_exp_avg_sqs: list[torch.Tensor] = []
+        state_steps: list[torch.Tensor] = []
+
+        for param in params:
+            local_param = to_local_if_dtensor(param)
+            local_grad = to_local_if_dtensor(param.grad)
+            if local_grad.dtype != dtype:
+                local_grad = local_grad.to(dtype)
+
+            state = self.state[param]
+            if not state:
+                state["step"] = torch.zeros((), dtype=torch.float32, device=device)
+                state["exp_avg"] = torch.zeros_like(param)
+                state["exp_avg_sq"] = torch.zeros_like(param)
+            step_tensor = state["step"]
+            if (
+                not torch.is_tensor(step_tensor)
+                or step_tensor.device != device
+                or step_tensor.dtype != torch.float32
+            ):
+                step_tensor = torch.as_tensor(
+                    step_tensor, dtype=torch.float32, device=device
+                ).reshape(())
+                state["step"] = step_tensor
+
+            local_params.append(local_param)
+            local_grads.append(local_grad)
+            local_exp_avgs.append(to_local_if_dtensor(state["exp_avg"]))
+            local_exp_avg_sqs.append(to_local_if_dtensor(state["exp_avg_sq"]))
+            state_steps.append(step_tensor)
+
+        torch._foreach_add_(state_steps, 1.0)
+        torch._fused_adamw_(
+            local_params,
+            local_grads,
+            local_exp_avgs,
+            local_exp_avg_sqs,
+            [],
+            state_steps,
+            amsgrad=False,
+            lr=lr,
+            beta1=beta1,
+            beta2=beta2,
+            weight_decay=weight_decay,
+            eps=eps,
+            maximize=maximize,
+            grad_scale=None,
+            found_inf=None,
+        )
+
+    def _step_foreach_bucket(
+        self,
+        params: list[torch.Tensor],
+        *,
+        dtype: torch.dtype,
+        lr: float,
+        beta1: float,
+        beta2: float,
+        eps: float,
+        weight_decay: float,
+        maximize: bool,
+    ) -> None:
+        step_buckets: dict[
+            int,
+            tuple[
+                list[torch.Tensor],
+                list[torch.Tensor],
+                list[torch.Tensor],
+                list[torch.Tensor],
+            ],
+        ] = {}
+
+        for param in params:
+            local_param = to_local_if_dtensor(param)
+            local_grad = to_local_if_dtensor(param.grad)
+            if local_grad.dtype != dtype:
+                local_grad = local_grad.to(dtype)
+            if maximize:
+                local_grad = local_grad.neg()
+
+            state = self.state[param]
+            if not state:
+                state["step"] = torch.zeros((), dtype=torch.float32, device="cpu")
+                state["exp_avg"] = torch.zeros_like(param)
+                state["exp_avg_sq"] = torch.zeros_like(param)
+
+            step_tensor = state["step"]
+            if (
+                not torch.is_tensor(step_tensor)
+                or step_tensor.device.type != "cpu"
+                or step_tensor.dtype != torch.float32
+            ):
+                step_val = (
+                    float(step_tensor.item())
+                    if torch.is_tensor(step_tensor)
+                    else float(step_tensor)
+                )
+                step_tensor = torch.tensor(step_val, dtype=torch.float32, device="cpu")
+                state["step"] = step_tensor
+
+            step = int(step_tensor.item()) + 1
+            step_tensor.fill_(float(step))
+
+            bucket = step_buckets.setdefault(step, ([], [], [], []))
+            bucket[0].append(local_param)
+            bucket[1].append(local_grad)
+            bucket[2].append(to_local_if_dtensor(state["exp_avg"]))
+            bucket[3].append(to_local_if_dtensor(state["exp_avg_sq"]))
+
+        for step, (
+            local_params,
+            local_grads,
+            local_exp_avgs,
+            local_exp_avg_sqs,
+        ) in step_buckets.items():
+            if weight_decay != 0.0 and lr != 0.0:
+                torch._foreach_mul_(local_params, 1.0 - lr * weight_decay)
+            torch._foreach_lerp_(local_exp_avgs, local_grads, 1.0 - beta1)
+            torch._foreach_mul_(local_exp_avg_sqs, beta2)
+            torch._foreach_addcmul_(
+                local_exp_avg_sqs, local_grads, local_grads, value=1.0 - beta2
+            )
+
+            bias_correction1 = 1.0 - beta1**step
+            bias_correction2 = 1.0 - beta2**step
+            step_size = lr / bias_correction1
+            denom = torch._foreach_sqrt(local_exp_avg_sqs)
+            torch._foreach_div_(denom, math.sqrt(bias_correction2))
+            torch._foreach_add_(denom, eps)
+            torch._foreach_addcdiv_(
+                local_params, local_exp_avgs, denom, value=-step_size
+            )
+
+
 def build_adamw(
     params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
     *,
@@ -986,12 +1321,18 @@ def build_adamw(
             chunk_bytes=streamed_adamw_chunk_bytes,
         )
 
+    param_list = _materialize_params(params)
+    if _has_dtensor_param(param_list):
+        return LocalShardAdamW(
+            param_list, eps=eps, weight_decay=weight_decay, fused=fused
+        )
+
     try:
         return torch.optim.AdamW(
-            params, eps=eps, weight_decay=weight_decay, fused=fused
+            param_list, eps=eps, weight_decay=weight_decay, fused=fused
         )
     except (RuntimeError, TypeError):
-        return torch.optim.AdamW(params, eps=eps, weight_decay=weight_decay)
+        return torch.optim.AdamW(param_list, eps=eps, weight_decay=weight_decay)
 
 
 def warmup_optimizer_state(optimizer: Optimizer) -> None:

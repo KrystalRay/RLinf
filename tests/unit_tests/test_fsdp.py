@@ -9381,3 +9381,508 @@ def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.parametrize("weight_decay", [0.0, 0.05])
+def test_local_shard_adamw_matches_torch_adamw(maximize: bool, weight_decay: float):
+    from rlinf.hybrid_engines.fsdp.optim import LocalShardAdamW
+
+    torch.manual_seed(1234)
+
+    p_ref_f32 = torch.nn.Parameter(torch.randn(6, 5, dtype=torch.float32))
+    p_ref_bf16 = torch.nn.Parameter(torch.randn(4, 3, dtype=torch.bfloat16))
+    p_ref_late = torch.nn.Parameter(torch.randn(3, 3, dtype=torch.float32))
+    p_loc_f32 = torch.nn.Parameter(p_ref_f32.detach().clone())
+    p_loc_bf16 = torch.nn.Parameter(p_ref_bf16.detach().clone())
+    p_loc_late = torch.nn.Parameter(p_ref_late.detach().clone())
+    p_empty = torch.nn.Parameter(torch.empty(0, dtype=torch.float32))
+
+    ref_opt = torch.optim.AdamW(
+        [
+            {"params": [p_ref_f32, p_ref_late], "lr": 1e-2},
+            {"params": [p_ref_bf16], "lr": 5e-3},
+        ],
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        weight_decay=weight_decay,
+        maximize=maximize,
+    )
+    loc_opt = LocalShardAdamW(
+        [
+            {"params": [p_loc_f32, p_loc_late], "lr": 1e-2},
+            {"params": [p_loc_bf16, p_empty], "lr": 5e-3},
+        ],
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        weight_decay=weight_decay,
+        maximize=maximize,
+        fused=True,
+    )
+
+    for step_idx in range(5):
+        g_f32 = torch.randn_like(p_ref_f32)
+        g_bf16 = torch.randn_like(p_ref_bf16)
+        p_ref_f32.grad = g_f32.clone()
+        p_ref_bf16.grad = g_bf16.clone()
+        p_loc_f32.grad = g_f32.clone()
+        p_loc_bf16.grad = g_bf16.clone()
+        p_empty.grad = torch.empty(0, dtype=torch.float32)
+
+        # Delay gradient on p_late to test per-parameter step bias correction.
+        if step_idx >= 2:
+            g_late = torch.randn_like(p_ref_late)
+            p_ref_late.grad = g_late.clone()
+            p_loc_late.grad = g_late.clone()
+        else:
+            p_ref_late.grad = None
+            p_loc_late.grad = None
+
+        ref_opt.step()
+        loc_opt.step()
+
+    torch.testing.assert_close(p_loc_f32, p_ref_f32, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(p_loc_late, p_ref_late, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(p_loc_bf16, p_ref_bf16, atol=1e-3, rtol=1e-3)
+
+    # Verify load_state_dict overwrites prior steps cleanly without stale step cache.
+    saved_sd = copy.deepcopy(loc_opt.state_dict())
+    extra_grad = torch.randn_like(p_ref_f32)
+    p_loc_f32.grad = extra_grad.clone()
+    p_loc_late.grad = None
+    p_loc_bf16.grad = None
+    loc_opt.step()
+
+    loc_opt.load_state_dict(saved_sd)
+    with torch.no_grad():
+        p_loc_f32.copy_(p_ref_f32)
+        p_loc_late.copy_(p_ref_late)
+    g_next = torch.randn_like(p_ref_f32)
+    g_next_late = torch.randn_like(p_ref_late)
+    p_ref_f32.grad = g_next.clone()
+    p_loc_f32.grad = g_next.clone()
+    p_ref_late.grad = g_next_late.clone()
+    p_loc_late.grad = g_next_late.clone()
+    p_ref_bf16.grad = None
+    p_loc_bf16.grad = None
+    ref_opt.step()
+    loc_opt.step()
+    torch.testing.assert_close(p_loc_f32, p_ref_f32, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(p_loc_late, p_ref_late, atol=1e-6, rtol=1e-6)
+
+
+def test_local_shard_adamw_dtensor_and_warmup():
+    from torch.distributed.tensor import (
+        DTensor,
+        Shard,
+        distribute_tensor,
+        init_device_mesh,
+    )
+
+    from rlinf.hybrid_engines.fsdp.optim import (
+        LocalShardAdamW,
+        build_adamw,
+        warmup_optimizer_state,
+    )
+
+    prev_env = {
+        k: os.environ.get(k)
+        for k in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE")
+    }
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29593"
+    os.environ["RANK"] = "0"
+    os.environ["WORLD_SIZE"] = "1"
+    created_pg = False
+    try:
+        if not dist.is_initialized():
+            dist.init_process_group("gloo", rank=0, world_size=1)
+            created_pg = True
+        mesh = init_device_mesh("cpu", (1,))
+        raw = torch.randn(4, 4, dtype=torch.float32)
+        p_dt = torch.nn.Parameter(distribute_tensor(raw.clone(), mesh, [Shard(0)]))
+        p_ref = torch.nn.Parameter(raw.clone())
+
+        opt_dt = build_adamw(
+            [{"params": (p for p in [p_dt]), "lr": 1e-3}],
+            eps=1e-8,
+            weight_decay=0.01,
+            fused=True,
+        )
+        assert isinstance(opt_dt, LocalShardAdamW)
+        assert len(opt_dt.param_groups[0]["params"]) == 1
+        warmup_optimizer_state(opt_dt)
+        assert isinstance(opt_dt.state[p_dt]["exp_avg"], DTensor)
+        assert isinstance(opt_dt.state[p_dt]["exp_avg_sq"], DTensor)
+        assert float(opt_dt.state[p_dt]["step"].item()) == 0.0
+
+        opt_ref = torch.optim.AdamW([p_ref], eps=1e-8, weight_decay=0.01)
+        for _ in range(3):
+            g = torch.randn(4, 4, dtype=torch.float32)
+            p_dt.grad = distribute_tensor(g.clone(), mesh, [Shard(0)])
+            p_ref.grad = g.clone()
+            opt_dt.step()
+            opt_ref.step()
+
+        torch.testing.assert_close(p_dt.to_local(), p_ref, atol=1e-6, rtol=1e-6)
+    finally:
+        if created_pg and dist.is_initialized():
+            dist.destroy_process_group()
+        for k, v in prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_fsdp2_before_micro_batch_controls_sync_and_reshard():
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    class _FakeFSDP2Model:
+        def __init__(self):
+            self.calls = []
+
+        def set_requires_gradient_sync(self, flag: bool) -> None:
+            self.calls.append(("sync", flag))
+
+        def set_is_last_backward(self, flag: bool) -> None:
+            self.calls.append(("last_bwd", flag))
+
+        def set_reshard_after_backward(self, flag: bool) -> None:
+            self.calls.append(("reshard_bwd", flag))
+
+    strat_no_reshard = FSDP2Strategy(
+        OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "enable_gradient_accumulation": True,
+                    "reshard_after_forward": False,
+                }
+            }
+        ),
+        world_size=1,
+        dp_group=None,
+    )
+    model_a = _FakeFSDP2Model()
+    strat_no_reshard.before_micro_batch(model_a, is_last_micro_batch=False)
+    strat_no_reshard.before_micro_batch(model_a, is_last_micro_batch=True)
+    assert model_a.calls == [
+        ("sync", False),
+        ("last_bwd", False),
+        ("reshard_bwd", False),
+        ("sync", True),
+        ("last_bwd", True),
+        ("reshard_bwd", True),
+    ]
+
+    strat_reshard = FSDP2Strategy(
+        OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "enable_gradient_accumulation": True,
+                    "reshard_after_forward": True,
+                }
+            }
+        ),
+        world_size=1,
+        dp_group=None,
+    )
+    model_b = _FakeFSDP2Model()
+    strat_reshard.before_micro_batch(model_b, is_last_micro_batch=False)
+    assert model_b.calls == [("sync", False), ("last_bwd", False)]
+
+
+def test_build_adamw_materializes_generator_param_groups():
+    from rlinf.hybrid_engines.fsdp.optim import build_adamw
+
+    p1 = torch.nn.Parameter(torch.randn(3, 3))
+    p2 = torch.nn.Parameter(torch.randn(2, 2))
+    opt = build_adamw(
+        [{"params": (p for p in [p1, p2]), "lr": 1e-3}],
+        eps=1e-8,
+        weight_decay=0.01,
+        fused=False,
+    )
+    assert len(opt.param_groups[0]["params"]) == 2
+    assert opt.param_groups[0]["params"] == [p1, p2]
+
+
+def test_local_shard_adamw_complex_sparse_and_amsgrad_hooks():
+    from rlinf.hybrid_engines.fsdp.optim import LocalShardAdamW
+
+    torch.manual_seed(7)
+    # Construct native AdamW first so torch.optim.AdamW.step is patched with
+    # Optimizer.profile_hook_step (.hooked=True), exercising hook double-firing.
+    _ = torch.optim.AdamW([torch.nn.Parameter(torch.randn(2))])
+
+    # 1. Complex parameters match native torch.optim.AdamW.
+    c_ref = torch.nn.Parameter(torch.randn(4, 3, dtype=torch.complex64))
+    c_loc = torch.nn.Parameter(c_ref.detach().clone())
+    opt_c_ref = torch.optim.AdamW([c_ref], lr=1e-2, weight_decay=0.02)
+    opt_c_loc = LocalShardAdamW([c_loc], lr=1e-2, weight_decay=0.02, fused=True)
+    for _ in range(3):
+        g = torch.randn(4, 3, dtype=torch.complex64)
+        c_ref.grad = g.clone()
+        c_loc.grad = g.clone()
+        opt_c_ref.step()
+        opt_c_loc.step()
+    torch.testing.assert_close(c_loc, c_ref, atol=1e-6, rtol=1e-6)
+
+    # 2. Sparse grad fails fast with RuntimeError before mutating any state.
+    p_dense = torch.nn.Parameter(torch.randn(3, 3))
+    p_sparse = torch.nn.Parameter(torch.randn(3, 3))
+    opt_sp = LocalShardAdamW([p_dense, p_sparse], lr=1e-2)
+    p_dense.grad = torch.randn_like(p_dense)
+    p_sparse.grad = torch.sparse_coo_tensor(
+        torch.tensor([[0, 1], [1, 2]]), torch.tensor([1.0, 2.0]), size=(3, 3)
+    )
+    with pytest.raises(RuntimeError, match="sparse"):
+        opt_sp.step()
+    assert opt_sp.state == {}
+
+    # 3. amsgrad=True matches native AdamW and fires hooks exactly once.
+    a_ref = torch.nn.Parameter(torch.randn(4, 4))
+    a_loc = torch.nn.Parameter(a_ref.detach().clone())
+    opt_a_ref = torch.optim.AdamW([a_ref], lr=1e-2, amsgrad=True)
+    opt_a_loc = LocalShardAdamW([a_loc], lr=1e-2, amsgrad=True)
+    pre_calls = 0
+    post_calls = 0
+
+    def _pre(_opt, _args, _kwargs):
+        nonlocal pre_calls
+        pre_calls += 1
+
+    def _post(_opt, _args, _kwargs):
+        nonlocal post_calls
+        post_calls += 1
+
+    opt_a_loc.register_step_pre_hook(_pre)
+    opt_a_loc.register_step_post_hook(_post)
+    for _ in range(3):
+        g = torch.randn(4, 4)
+        a_ref.grad = g.clone()
+        a_loc.grad = g.clone()
+        opt_a_ref.step()
+        opt_a_loc.step()
+    assert pre_calls == 3 and post_calls == 3
+    torch.testing.assert_close(a_loc, a_ref, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
+@pytest.mark.parametrize("maximize", [False, True])
+def test_local_shard_adamw_fused_bucket_matches_torch_adamw(
+    dtype: torch.dtype, maximize: bool
+):
+    from rlinf.hybrid_engines.fsdp.optim import LocalShardAdamW
+
+    torch.manual_seed(99)
+    p_ref = torch.nn.Parameter(torch.randn(5, 4, dtype=dtype))
+    p_ref_late = torch.nn.Parameter(torch.randn(3, 3, dtype=dtype))
+    p_loc = torch.nn.Parameter(p_ref.detach().clone())
+    p_loc_late = torch.nn.Parameter(p_ref_late.detach().clone())
+
+    opt_ref = torch.optim.AdamW(
+        [p_ref, p_ref_late],
+        lr=1e-2,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        weight_decay=0.05,
+        maximize=maximize,
+    )
+    opt_loc = LocalShardAdamW(
+        [p_loc, p_loc_late],
+        lr=1e-2,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        weight_decay=0.05,
+        maximize=maximize,
+        fused=True,
+    )
+    for step_idx in range(4):
+        g1 = torch.randn_like(p_ref)
+        p_ref.grad = g1.clone()
+        p_loc.grad = g1.clone()
+        active = [p_loc]
+        if step_idx >= 2:
+            g2 = torch.randn_like(p_ref_late)
+            p_ref_late.grad = g2.clone()
+            p_loc_late.grad = g2.clone()
+            active.append(p_loc_late)
+        else:
+            p_ref_late.grad = None
+            p_loc_late.grad = None
+        opt_ref.step()
+        with torch.no_grad():
+            opt_loc._step_fused_bucket(
+                active,
+                device=torch.device("cpu"),
+                dtype=dtype,
+                lr=1e-2,
+                beta1=0.9,
+                beta2=0.95,
+                eps=1e-8,
+                weight_decay=0.05,
+                maximize=maximize,
+            )
+
+    tol = 1e-2 if dtype == torch.bfloat16 else 1e-6
+    torch.testing.assert_close(p_loc, p_ref, atol=tol, rtol=tol)
+    torch.testing.assert_close(p_loc_late, p_ref_late, atol=tol, rtol=tol)
+
+
+def _fsdp2_uneven_shard_dcp_worker(rank: int, rendezvous: str, ckpt_dir: str):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_state_dict,
+        set_state_dict,
+    )
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from rlinf.hybrid_engines.fsdp.optim import (
+        LocalShardAdamW,
+        build_adamw,
+        warmup_optimizer_state,
+    )
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    class _UnevenModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(4, 4, bias=False)
+            self.scale = torch.nn.Parameter(torch.ones(1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x) * self.scale
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        strat = FSDP2Strategy(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "enable_gradient_accumulation": True,
+                        "reshard_after_forward": False,
+                    }
+                }
+            ),
+            world_size=2,
+            dp_group=None,
+        )
+
+        def _build_sharded():
+            torch.manual_seed(42)
+            m = _UnevenModel()
+            fully_shard(m, mesh=mesh, reshard_after_forward=False)
+            opt = build_adamw(
+                [{"params": m.parameters(), "lr": 1e-2}],
+                eps=1e-8,
+                weight_decay=0.01,
+                fused=False,
+            )
+            assert isinstance(opt, LocalShardAdamW)
+            return m, opt
+
+        # 1. Post-warmup DCP round-trip with empty local shard on rank 1.
+        model_a, opt_a = _build_sharded()
+        warmup_optimizer_state(opt_a)
+        assert model_a.scale in opt_a.state
+        warmup_dir = os.path.join(ckpt_dir, "warmup")
+        m_sd, o_sd = get_state_dict(model_a, opt_a, options=StateDictOptions())
+        dcp.save({"model": m_sd, "optimizer": o_sd}, checkpoint_id=warmup_dir)
+
+        model_b, opt_b = _build_sharded()
+        warmup_optimizer_state(opt_b)
+        m_load, o_load = get_state_dict(model_b, opt_b, options=StateDictOptions())
+        dcp.load({"model": m_load, "optimizer": o_load}, checkpoint_id=warmup_dir)
+        set_state_dict(
+            model_b,
+            opt_b,
+            model_state_dict=m_load,
+            optim_state_dict=o_load,
+            options=StateDictOptions(),
+        )
+
+        # 2. Real 2-micro-batch grad-accum + step + DCP round-trip.
+        for micro in range(2):
+            with strat.before_micro_batch(model_a, is_last_micro_batch=(micro == 1)):
+                torch.manual_seed(100 + rank * 10 + micro)
+                loss = model_a(torch.randn(2, 4)).square().mean() / 2.0
+                loss.backward()
+        opt_a.step()
+        opt_a.zero_grad(set_to_none=True)
+
+        step_dir = os.path.join(ckpt_dir, "step1")
+        m_sd2, o_sd2 = get_state_dict(model_a, opt_a, options=StateDictOptions())
+        dcp.save({"model": m_sd2, "optimizer": o_sd2}, checkpoint_id=step_dir)
+
+        m_load2, o_load2 = get_state_dict(model_b, opt_b, options=StateDictOptions())
+        dcp.load({"model": m_load2, "optimizer": o_load2}, checkpoint_id=step_dir)
+        set_state_dict(
+            model_b,
+            opt_b,
+            model_state_dict=m_load2,
+            optim_state_dict=o_load2,
+            options=StateDictOptions(),
+        )
+        assert float(opt_b.state[model_b.scale]["step"].item()) == 1.0
+        torch.testing.assert_close(
+            model_b.linear.weight.to_local(), model_a.linear.weight.to_local()
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_local_shard_adamw_uneven_fsdp2_dcp_roundtrip(tmp_path):
+    torch.multiprocessing.spawn(
+        _fsdp2_uneven_shard_dcp_worker,
+        args=(str(tmp_path / "rendezvous"), str(tmp_path / "ckpt")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_fsdp_model_manager_clears_post_optim_event_on_weight_writes(tmp_path):
+    from unittest.mock import MagicMock
+
+    from torch.distributed.fsdp import FSDPModule
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    class _DummyFSDP2(FSDPModule):
+        def __new__(cls):
+            return object.__new__(cls)
+
+        def __init__(self):
+            self.events: list[object] = []
+
+        def set_post_optim_event(self, event) -> None:
+            self.events.append(event)
+
+    manager = object.__new__(FSDPModelManager)
+    manager.model = _DummyFSDP2()
+    manager._cfg = OmegaConf.create({"fsdp_config": {"save_full_model_weights": True}})
+    manager._strategy = MagicMock()
+    manager.optimizer = MagicMock()
+    manager.lr_scheduler = MagicMock()
+    manager.ema = MagicMock()
+    manager.is_weight_offloaded = False
+    manager.is_optimizer_offloaded = False
+    manager.device = 0
+
+    manager.load_model_with_state_dict({}, cpu_offload=False, full_state_dict=True)
+    manager.load_checkpoint(str(tmp_path))
+    manager.save_checkpoint(str(tmp_path))
+    manager.load_param_and_grad(0)
+    assert manager.model.events == [None, None, None, None]

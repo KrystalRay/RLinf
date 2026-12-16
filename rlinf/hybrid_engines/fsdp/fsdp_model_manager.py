@@ -447,6 +447,11 @@ class FSDPModelManager:
         )
         return state_dict
 
+    def _clear_post_optim_event(self) -> None:
+        """Drop any pending post-optimizer event after out-of-band weight writes."""
+        if isinstance(self.model, FSDPModule):
+            self.model.set_post_optim_event(None)
+
     def load_model_with_state_dict(
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
@@ -460,6 +465,7 @@ class FSDPModelManager:
             cpu_offload,
             full_state_dict,
         )
+        self._clear_post_optim_event()
 
     def load_checkpoint(self, load_path: str) -> None:
         """
@@ -487,6 +493,7 @@ class FSDPModelManager:
                 Worker.torch_platform.empty_cache()
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
+        self._clear_post_optim_event()
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         """
@@ -523,6 +530,8 @@ class FSDPModelManager:
                     save_full_model_weights=save_full_model_weights,
                 )
         finally:
+            if self.ema is not None:
+                self._clear_post_optim_event()
             if restore_weight_offload:
                 self.offload_param_and_grad()
             if restore_optimizer_offload:
@@ -551,6 +560,7 @@ class FSDPModelManager:
         self._strategy.onload_param_and_grad(self.model, device_id, load_grad)
         if self.ema is not None:
             self.ema.onload(self.model)
+        self._clear_post_optim_event()
         self.is_weight_offloaded = False
 
     def offload_optimizer(self) -> None:
@@ -599,6 +609,18 @@ class FSDPModelManager:
                 self.ema.update(self.model)
 
         self.grad_scaler.update()
+
+        # A fresh post-optimizer event lets the next iteration's all-gather streams
+        # wait only on parameter readiness instead of unrelated post-step host work.
+        if (
+            isinstance(self.model, FSDPModule)
+            and Worker.torch_platform is not None
+            and Worker.torch_device_type == "cuda"
+            and Worker.torch_platform.is_available()
+        ):
+            post_optim_event = Worker.torch_platform.Event()
+            post_optim_event.record()
+            self.model.set_post_optim_event(post_optim_event)
 
         if self.critic_warmup_steps > 0:
             lr_list = [0.0 for _ in self.optimizer.param_groups]
