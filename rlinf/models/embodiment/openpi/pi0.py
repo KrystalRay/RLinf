@@ -21,6 +21,7 @@ subclasses (eval / RL / DAgger / DSRL) inherit this module.
 
 from __future__ import annotations
 
+import struct
 from types import SimpleNamespace
 from typing import Any, Sequence
 
@@ -87,6 +88,26 @@ def posemb_sincos(
     return torch.cat([torch.sin(sinusoid_input), torch.cos(sinusoid_input)], dim=-1).to(
         pos.dtype
     )
+
+
+def _euler_timesteps(num_steps: int, *, pytorch_numerics: bool) -> list[float]:
+    """Build exact Euler ODE timesteps on host without per-step device syncs."""
+    dt = -1.0 / num_steps
+    if pytorch_numerics:
+        dt_f32 = struct.unpack("f", struct.pack("f", dt))[0]
+        t = 1.0
+        threshold = struct.unpack("f", struct.pack("f", -dt_f32 / 2.0))[0]
+        vals: list[float] = []
+        while t >= threshold:
+            vals.append(t)
+            t = struct.unpack("f", struct.pack("f", t + dt_f32))[0]
+        return vals
+    t = 1.0
+    vals = []
+    while t >= -dt / 2:
+        vals.append(t)
+        t = t + dt
+    return vals
 
 
 class Pi0(model.BaseModel):
@@ -236,20 +257,41 @@ class Pi0(model.BaseModel):
                     ]
                 ).tolist()
                 current_only_by_camera = dict(zip(history_names, current_only))
-        for name in image_names:
-            image_mask = obs.image_masks[name]
-            if self._config.short_memory:
+        if not self._config.short_memory:
+            imgs_list = [obs.images[name] for name in image_names]
+            if (
+                len(imgs_list) > 1
+                and imgs_list[0].shape[0] > 0
+                and all(
+                    im.shape == imgs_list[0].shape
+                    and im.dtype == imgs_list[0].dtype
+                    and im.device == imgs_list[0].device
+                    for im in imgs_list[1:]
+                )
+            ):
+                batch_sz = imgs_list[0].shape[0]
+                batched_tokens, _ = self.img(torch.cat(imgs_list, dim=0))
+                token_chunks = batched_tokens.split([batch_sz] * len(imgs_list), dim=0)
+            else:
+                token_chunks = tuple(self.img(im)[0] for im in imgs_list)
+            image_entries = [
+                (image_tokens, obs.image_masks[name])
+                for name, image_tokens in zip(image_names, token_chunks, strict=True)
+            ]
+        else:
+            image_entries = []
+            for name in image_names:
+                image_mask = obs.image_masks[name]
                 image_tokens, _ = self.img(
                     obs.images[name],
                     frame_mask=image_mask,
                     time_offsets=obs.history_time_offsets,
                     current_only=current_only_by_camera.get(name),
                 )
-                image_mask = image_mask[:, -1]
-            else:
-                image_tokens, _ = self.img(obs.images[name])
-            tokens.append(image_tokens)
+                image_entries.append((image_tokens, image_mask[:, -1]))
 
+        for image_tokens, image_mask in image_entries:
+            tokens.append(image_tokens)
             # Image tokens use bidirectional attention
             input_mask.append(
                 einops.repeat(image_mask, "b -> b s", s=image_tokens.shape[1])
@@ -325,25 +367,19 @@ class Pi0(model.BaseModel):
         # Embed actions
         action_tokens = self.action_in_proj(noisy_actions)
 
-        # Time embedding
-        time_emb = posemb_sincos(
-            timestep,
-            self.action_in_proj.out_features,
-            min_period=4e-3,
-            max_period=4.0,
-            pytorch_numerics=self._config.pytorch_numerics,
-        )
-
         if self.pi05:
             # Time MLP for adaRMS conditioning
-            time_emb = self.time_mlp_in(time_emb)
-            time_emb = F.silu(time_emb)
-            time_emb = self.time_mlp_out(time_emb)
-            time_emb = F.silu(time_emb)
             action_expert_tokens = action_tokens
-            adarms_cond = time_emb
+            adarms_cond = self.compute_adarms_cond_schedule(timestep)
         else:
-            # Mix timestep + action through MLP
+            # Time embedding + mix timestep & action through MLP
+            time_emb = posemb_sincos(
+                timestep,
+                self.action_in_proj.out_features,
+                min_period=4e-3,
+                max_period=4.0,
+                pytorch_numerics=self._config.pytorch_numerics,
+            )
             time_tokens = einops.repeat(
                 time_emb, "b emb -> b s emb", s=self.action_horizon
             )
@@ -474,23 +510,25 @@ class Pi0(model.BaseModel):
         )
         return outputs[0], prefix_mask, kv_cache
 
-    def run_suffix(
-        self,
-        observation: model.Observation,
-        x_t: torch.Tensor,
-        t_tensor: torch.Tensor,
-        kv_cache: tuple,
-        prefix_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        """One suffix forward pass (action expert) given the prefix KV cache.
+    def prepare_suffix_context(
+        self, prefix_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Precompute loop-invariant suffix attention mask and positions per prefix.
 
-        Returns the action-expert hidden states sliced to the last
-        ``action_horizon`` positions: (B, action_horizon, action_expert_width).
+        Args:
+            prefix_mask: ``(B, prefix_len)`` boolean mask of valid prefix tokens.
+
+        Returns:
+            Tuple ``(full_attn_mask, suffix_positions)`` with shapes
+            ``(B, suffix_len, prefix_len + suffix_len)`` and ``(B, suffix_len)``.
         """
-        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-            observation, x_t, t_tensor
+        B = prefix_mask.shape[0]
+        device = prefix_mask.device
+        suffix_len = self.action_horizon if self.pi05 else (1 + self.action_horizon)
+        suffix_mask = torch.ones((B, suffix_len), dtype=torch.bool, device=device)
+        suffix_ar_mask = torch.arange(suffix_len, device=device) < (
+            1 if self.pi05 else 2
         )
-        suffix_len = suffix_tokens.shape[1]
         suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
         prefix_to_suffix_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_len)
         full_attn_mask = torch.cat([prefix_to_suffix_mask, suffix_attn_mask], dim=-1)
@@ -498,6 +536,85 @@ class Pi0(model.BaseModel):
             torch.sum(prefix_mask, dim=-1)[:, None]
             + torch.cumsum(suffix_mask.int(), dim=-1)
             - 1
+        )
+        return full_attn_mask, suffix_positions
+
+    def compute_adarms_cond_schedule(
+        self, timesteps: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Evaluate Pi0.5 ``time_mlp`` across a 1-D tensor of denoise timesteps.
+
+        Args:
+            timesteps: 1-D tensor of denoise timesteps with shape ``(N,)``
+                (e.g., ``(num_steps,)`` schedules or ``(B,)`` batches).
+
+        Returns:
+            ``(N, action_expert_width)`` adaRMS conditioning tensor for
+            Pi0.5, or ``None`` for Pi0.
+        """
+        if not self.pi05:
+            return None
+        time_emb = posemb_sincos(
+            timesteps,
+            self.action_in_proj.out_features,
+            min_period=4e-3,
+            max_period=4.0,
+            pytorch_numerics=self._config.pytorch_numerics,
+        )
+        time_emb = self.time_mlp_in(time_emb)
+        time_emb = F.silu(time_emb)
+        time_emb = self.time_mlp_out(time_emb)
+        return F.silu(time_emb)
+
+    def run_suffix(
+        self,
+        observation: model.Observation,
+        x_t: torch.Tensor,
+        t_tensor: torch.Tensor | None,
+        kv_cache: tuple,
+        prefix_mask: torch.Tensor,
+        *,
+        suffix_context: tuple[torch.Tensor, torch.Tensor] | None = None,
+        cached_adarms_cond: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """One suffix forward pass (action expert) given the prefix KV cache.
+
+        Args:
+            observation: Preprocessed observation (used for state in Pi0).
+            x_t: Noisy action chunk ``(B, action_horizon, action_dim)``.
+            t_tensor: ``(B,)`` timestep tensor; may be ``None`` only when
+                ``self.pi05`` is True and ``cached_adarms_cond`` is supplied.
+            kv_cache: Per-layer prefix KV cache from :meth:`build_prefix_cache`.
+            prefix_mask: ``(B, prefix_len)`` boolean mask of valid prefix tokens.
+            suffix_context: Optional precomputed ``(full_attn_mask, suffix_positions)``
+                pair from :meth:`prepare_suffix_context`.
+            cached_adarms_cond: Optional precomputed Pi0.5 adaRMS conditioning
+                ``(B, action_expert_width)``.
+
+        Returns:
+            Action-expert hidden states sliced to the last ``action_horizon``
+            positions: ``(B, action_horizon, action_expert_width)``.
+        """
+        if cached_adarms_cond is not None and not self.pi05:
+            raise ValueError(
+                f"cached_adarms_cond requires self.pi05=True; got pi05={self.pi05}."
+            )
+        if cached_adarms_cond is not None:
+            suffix_tokens = self.action_in_proj(x_t)
+            adarms_cond = cached_adarms_cond
+        else:
+            if t_tensor is None:
+                raise ValueError(
+                    "run_suffix requires t_tensor when cached_adarms_cond is None; "
+                    f"got pi05={self.pi05}, t_tensor=None, cached_adarms_cond=None."
+                )
+            suffix_tokens, _, _, adarms_cond = self.embed_suffix(
+                observation, x_t, t_tensor
+            )
+        full_attn_mask, suffix_positions = (
+            suffix_context
+            if suffix_context is not None
+            else self.prepare_suffix_context(prefix_mask)
         )
         outputs, _ = self.llm(
             [None, suffix_tokens],
@@ -581,7 +698,7 @@ class Pi0(model.BaseModel):
         """
         observation = model.preprocess_observation(observation, train=False)
 
-        dt = -1.0 / num_steps
+        dt_val = -1.0 / num_steps
         B = observation.state.shape[0]
         device = observation.state.device
 
@@ -593,24 +710,38 @@ class Pi0(model.BaseModel):
         _, prefix_mask, kv_cache = self.build_prefix_cache(observation)
 
         x_t = noise
-        t = 1.0
-        if self._config.pytorch_numerics:
-            t = torch.tensor(t, device=device, dtype=torch.float32)
-            dt = torch.tensor(dt, device=device, dtype=torch.float32)
+        t_vals = _euler_timesteps(
+            num_steps, pytorch_numerics=self._config.pytorch_numerics
+        )
+        euler_timesteps = torch.tensor(t_vals, device=device, dtype=torch.float32)
+        dt: float | torch.Tensor = (
+            torch.tensor(dt_val, device=device, dtype=torch.float32)
+            if self._config.pytorch_numerics
+            else dt_val
+        )
+
+        suffix_context = self.prepare_suffix_context(prefix_mask)
+        adarms_cond_all = self.compute_adarms_cond_schedule(euler_timesteps)
 
         # Euler integration
-        while t >= -dt / 2:
-            t_tensor = (
-                t.expand(B)
-                if self._config.pytorch_numerics
-                else torch.full((B,), t, device=device, dtype=torch.float32)
-            )
+        for idx in range(len(t_vals)):
+            if adarms_cond_all is not None:
+                step_adarms = adarms_cond_all[idx : idx + 1].expand(B, -1)
+                t_tensor = None
+            else:
+                step_adarms = None
+                t_tensor = euler_timesteps[idx].expand(B)
             suffix_out_act = self.run_suffix(
-                observation, x_t, t_tensor, kv_cache, prefix_mask
+                observation,
+                x_t,
+                t_tensor,
+                kv_cache,
+                prefix_mask,
+                suffix_context=suffix_context,
+                cached_adarms_cond=step_adarms,
             )
             v_t = self.velocity_from_suffix(suffix_out_act)
             x_t = x_t + dt * v_t
-            t = t + dt
 
         return x_t
 

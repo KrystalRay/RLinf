@@ -97,12 +97,10 @@ def apply_output_transform(
 ) -> dict:
     """Apply the openpi output pipeline per-sample then recombine."""
     batch_size = outputs["actions"].shape[0]
+    outputs_np = tree_map(_to_numpy, outputs)
     transformed = []
     for i in range(batch_size):
-        sample = tree_map(
-            lambda x: _to_numpy(x[i]) if torch.is_tensor(x) else x[i],
-            outputs,
-        )
+        sample = tree_map(lambda x: x[i], outputs_np)
         sample = transform_fn(sample)
         transformed.append(sample)
     recombined = tree_map(

@@ -27,25 +27,111 @@ def get_timesteps(num_steps: int, device: torch.device | str) -> torch.Tensor:
     return torch.cat([timesteps, torch.zeros(1, device=device)])
 
 
+def _compute_sde_sigmas(timesteps: torch.Tensor, noise_level: float) -> torch.Tensor:
+    denom_timesteps = torch.where(timesteps == 1, timesteps[1], timesteps)
+    sigma_ratio = timesteps / (1 - denom_timesteps)
+    return noise_level * torch.sqrt(sigma_ratio)[:-1]
+
+
+def prepare_sde_schedule(
+    num_steps: int,
+    *,
+    noise_method: str,
+    noise_level: float,
+    device: torch.device | str,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Precompute ``(timesteps, deltas, sigmas)`` once per denoise trajectory.
+
+    Args:
+        num_steps: Number of denoise steps.
+        noise_method: Sampler noise scheme (``flow_sde``, ``flow_ode``,
+            ``flow_cps``, or ``flow_noise``).
+        noise_level: SDE/CPS noise scale.
+        device: Target device for the precomputed schedule tensors.
+        dtype: Floating dtype for schedule tensors.
+
+    Returns:
+        Tuple ``(timesteps, deltas, sigmas)`` where ``sigmas`` is populated for
+        ``noise_method='flow_sde'`` and ``None`` otherwise.
+    """
+    timesteps = get_timesteps(num_steps, device).to(dtype)
+    deltas = timesteps[:-1] - timesteps[1:]
+    sigmas = (
+        _compute_sde_sigmas(timesteps, noise_level)
+        if noise_method == "flow_sde"
+        else None
+    )
+    return timesteps, deltas, sigmas
+
+
 def sample_mean_var(
     x_t: torch.Tensor,
     v_t: torch.Tensor,
-    idx: torch.Tensor,
+    idx: torch.Tensor | int,
     *,
     noise_method: str,
     noise_level: float,
     num_steps: int,
     noise_std: torch.Tensor | None = None,
+    schedule: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute the ``(x_t_mean, x_t_std)`` pair for one denoise step.
 
     Matches ``OpenPi0ForRLActionPrediction.sample_mean_var_val``.
-    ``noise_std`` is required when ``noise_method='flow_noise'`` (from ExploreNoiseNet).
+
+    Args:
+        x_t: Current noisy action state ``(B, H, D)``.
+        v_t: Predicted velocity ``(B, H, D)``.
+        idx: Scalar step index or ``(B,)`` per-sample step index tensor.
+        noise_method: Sampler noise scheme.
+        noise_level: SDE/CPS noise scale.
+        num_steps: Total denoise steps in the trajectory.
+        noise_std: Required when ``noise_method='flow_noise'`` (from ExploreNoiseNet).
+        schedule: Optional precomputed tuple from :func:`prepare_sde_schedule`
+            with matching ``num_steps``, ``x_t.device``, ``x_t.dtype``, and
+            (for ``noise_method='flow_sde'``) ``noise_level``. A ``flow_sde``
+            schedule may also be reused on ``flow_ode`` steps.
+
+    Returns:
+        Tuple ``(x_t_mean, x_t_std)`` with the same shape and dtype as ``x_t``.
     """
     device = x_t.device
-    timesteps = get_timesteps(num_steps, device).to(x_t.dtype)
-    t_input = timesteps[idx][:, None, None].expand_as(x_t)
-    delta = (timesteps[idx] - timesteps[idx + 1])[:, None, None].expand_as(x_t)
+    if schedule is not None:
+        timesteps, deltas, pre_sigmas = schedule
+        expected_t_shape = (num_steps + 1,)
+        expected_step_shape = (num_steps,)
+        checks: list[tuple[str, torch.Tensor, tuple[int, ...]]] = [
+            ("timesteps", timesteps, expected_t_shape),
+            ("deltas", deltas, expected_step_shape),
+        ]
+        if pre_sigmas is not None:
+            checks.append(("sigmas", pre_sigmas, expected_step_shape))
+        for name, tensor, expected_shape in checks:
+            if (
+                tensor.device != device
+                or tensor.dtype != x_t.dtype
+                or tensor.shape != expected_shape
+            ):
+                raise ValueError(
+                    f"schedule[{name!r}] expected device={device}, dtype={x_t.dtype}, "
+                    f"shape={expected_shape}; got device={tensor.device}, "
+                    f"dtype={tensor.dtype}, shape={tuple(tensor.shape)}."
+                )
+    else:
+        timesteps, deltas, pre_sigmas = prepare_sde_schedule(
+            num_steps,
+            noise_method=noise_method,
+            noise_level=noise_level,
+            device=device,
+            dtype=x_t.dtype,
+        )
+    if isinstance(idx, int):
+        t_input = timesteps[idx].reshape(1, 1, 1).expand_as(x_t)
+        delta = deltas[idx].reshape(1, 1, 1).expand_as(x_t)
+    else:
+        t_input = timesteps[idx][:, None, None].expand_as(x_t)
+        delta = deltas[idx][:, None, None].expand_as(x_t)
     x0_pred = x_t - v_t * t_input
     x1_pred = x_t + v_t * (1 - t_input)
 
@@ -54,10 +140,15 @@ def sample_mean_var(
         x1_weight = t_input - delta
         x_t_std = torch.zeros_like(t_input)
     elif noise_method == "flow_sde":
-        denom_timesteps = torch.where(timesteps == 1, timesteps[1], timesteps)
-        sigma_ratio = timesteps / (1 - denom_timesteps)
-        sigmas = noise_level * torch.sqrt(sigma_ratio)[:-1]
-        sigma_i = sigmas[idx][:, None, None].expand_as(x_t)
+        sigmas = (
+            pre_sigmas
+            if pre_sigmas is not None
+            else _compute_sde_sigmas(timesteps, noise_level)
+        )
+        if isinstance(idx, int):
+            sigma_i = sigmas[idx].reshape(1, 1, 1).expand_as(x_t)
+        else:
+            sigma_i = sigmas[idx][:, None, None].expand_as(x_t)
         x0_weight = torch.ones_like(t_input) - (t_input - delta)
         x1_weight = (t_input - delta) - sigma_i * sigma_i * delta / (2 * t_input)
         x_t_std = torch.sqrt(delta) * sigma_i

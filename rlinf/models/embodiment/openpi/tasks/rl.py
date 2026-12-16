@@ -258,7 +258,9 @@ class Pi0RL(EnvIO, Pi0):
                 "art_anchor_noise requires openpi.rl_mode='art', "
                 f"got {rl_cfg.rl_mode!r}."
             )
-        if rl_cfg.joint_logprob or collect_nft or collect_art:
+        all_steps_noisy = bool(rl_cfg.joint_logprob or collect_nft or collect_art)
+        if all_steps_noisy:
+            chosen = 0
             chosen_per_step = torch.arange(num_steps, device=device)
             denoise_inds = chosen_per_step[None].expand(B, -1).contiguous()
         else:
@@ -269,10 +271,19 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         nft_state = self._init_nft_state(collect_nft, noise, num_steps, device)
-        timesteps = rl_sampler.get_timesteps(num_steps, device)
-        idx_step = torch.empty(B, device=device, dtype=torch.long)
+        sde_schedule = rl_sampler.prepare_sde_schedule(
+            num_steps,
+            noise_method=rl_cfg.noise_method,
+            noise_level=rl_cfg.noise_level,
+            device=device,
+            dtype=torch.float32,
+        )
+        timesteps = sde_schedule[0]
+        suffix_context = self.prepare_suffix_context(prefix_mask)
+        adarms_cond_all = self.compute_adarms_cond_schedule(timesteps[:-1])
         chains = [noise]
         log_probs: list[torch.Tensor] = []
+        chosen_log_prob: torch.Tensor | None = None
         suffix_values: list[torch.Tensor] = []
         x_t = noise
 
@@ -284,29 +295,36 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         for idx in range(num_steps):
-            method = (
-                rl_cfg.noise_method
-                if idx == int(denoise_inds[0, idx].item())
-                else "flow_ode"
-            )
-            t_val = float(timesteps[idx].item())
-            t_tensor = torch.full((B,), t_val, device=device, dtype=torch.float32)
+            is_noisy_step = all_steps_noisy or idx == chosen
+            method = rl_cfg.noise_method if is_noisy_step else "flow_ode"
+            if adarms_cond_all is not None:
+                step_adarms = adarms_cond_all[idx : idx + 1].expand(B, -1)
+                t_tensor = None
+            else:
+                step_adarms = None
+                t_tensor = timesteps[idx].expand(B)
             suffix_act = self.run_suffix(
-                observation, x_t, t_tensor, kv_cache, prefix_mask
+                observation,
+                x_t,
+                t_tensor,
+                kv_cache,
+                prefix_mask,
+                suffix_context=suffix_context,
+                cached_adarms_cond=step_adarms,
             )
             v_t = self.velocity_from_suffix(suffix_act).to(torch.float32)
             noise_std = None
             if method == "flow_noise":
                 noise_std = self.noise_head(suffix_act).to(torch.float32)
-            idx_step.fill_(idx)
             x_t_mean, x_t_std = rl_sampler.sample_mean_var(
                 x_t.to(torch.float32),
                 v_t,
-                idx_step,
+                idx,
                 noise_method=method,
                 noise_level=rl_cfg.noise_level,
                 num_steps=num_steps,
                 noise_std=noise_std,
+                schedule=sde_schedule,
             )
             x_t_prev = x_t
             step_noise = torch.randn(
@@ -314,7 +332,10 @@ class Pi0RL(EnvIO, Pi0):
             )
             x_t = x_t_mean + step_noise * x_t_std
             self._update_nft_state(nft_state, idx, x_t_prev, v_t, x_t, method)
-            log_probs.append(rl_sampler.gaussian_logprob(x_t, x_t_mean, x_t_std))
+            if rl_cfg.joint_logprob:
+                log_probs.append(rl_sampler.gaussian_logprob(x_t, x_t_mean, x_t_std))
+            elif idx == chosen:
+                chosen_log_prob = rl_sampler.gaussian_logprob(x_t, x_t_mean, x_t_std)
             chains.append(x_t)
             if compute_values and rl_cfg.add_value_head and not rl_cfg.value_after_vlm:
                 suffix_values.append(
@@ -329,15 +350,22 @@ class Pi0RL(EnvIO, Pi0):
 
         x_0 = x_t
         chains_tensor = torch.stack(chains, dim=1).contiguous()
-        log_probs_stacked = torch.stack(log_probs, dim=1)
-        log_probs_stacked = log_probs_stacked[:, :, : self.action_chunk, :env_dim]
         if rl_cfg.joint_logprob:
-            log_probs_picked = log_probs_stacked.mean(dim=1)
+            log_probs_stacked = torch.stack(log_probs, dim=1)
+            log_probs_picked = (
+                log_probs_stacked[:, :, : self.action_chunk, :env_dim]
+                .mean(dim=1)
+                .float()
+                .contiguous()
+            )
         else:
-            log_probs_picked = log_probs_stacked[
-                torch.arange(B, device=device), denoise_inds[:, 0]
-            ]
-        log_probs_picked = log_probs_picked.float().contiguous()
+            assert chosen_log_prob is not None, (
+                f"expected chosen_log_prob to be populated for chosen={chosen} "
+                f"within num_steps={num_steps}, got None"
+            )
+            log_probs_picked = (
+                chosen_log_prob[:, : self.action_chunk, :env_dim].float().contiguous()
+            )
 
         if vlm_value is not None:
             prev_values = vlm_value[:, None].float().contiguous()

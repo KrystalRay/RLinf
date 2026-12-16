@@ -10826,3 +10826,560 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
     assert evaluation.env.eval.total_num_envs == 1
     assert evaluation.cluster.component_placement.rollout == 0
+
+
+@pytest.mark.parametrize(
+    "noise_method", ["flow_sde", "flow_ode", "flow_cps", "flow_noise"]
+)
+@pytest.mark.parametrize("num_steps", [1, 5])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_openpi_prepare_sde_schedule_matches_unscheduled(
+    noise_method: str, num_steps: int, dtype: torch.dtype
+):
+    from rlinf.models.embodiment.openpi.sampling import rl_sampler
+
+    torch.manual_seed(42)
+    noise_level = 0.3
+    bsz, chunk, dim = 4, 5, 7
+    x_t = torch.randn((bsz, chunk, dim), dtype=dtype)
+    v_t = torch.randn((bsz, chunk, dim), dtype=dtype)
+    noise_std = (
+        torch.rand((bsz, chunk, dim), dtype=dtype) + 0.05
+        if noise_method == "flow_noise"
+        else None
+    )
+
+    schedule = rl_sampler.prepare_sde_schedule(
+        num_steps,
+        noise_method=noise_method,
+        noise_level=noise_level,
+        device="cpu",
+        dtype=dtype,
+    )
+    for step_idx in range(num_steps):
+        idx_tensor = torch.full((bsz,), step_idx, dtype=torch.long)
+        mean_ref, std_ref = rl_sampler.sample_mean_var(
+            x_t,
+            v_t,
+            idx_tensor,
+            noise_method=noise_method,
+            noise_level=noise_level,
+            num_steps=num_steps,
+            noise_std=noise_std,
+        )
+        mean_fast, std_fast = rl_sampler.sample_mean_var(
+            x_t,
+            v_t,
+            step_idx,
+            noise_method=noise_method,
+            noise_level=noise_level,
+            num_steps=num_steps,
+            noise_std=noise_std,
+            schedule=schedule,
+        )
+        mean_int_ref, std_int_ref = rl_sampler.sample_mean_var(
+            x_t,
+            v_t,
+            step_idx,
+            noise_method=noise_method,
+            noise_level=noise_level,
+            num_steps=num_steps,
+            noise_std=noise_std,
+        )
+        assert torch.equal(mean_fast, mean_ref)
+        assert torch.equal(std_fast, std_ref)
+        assert torch.equal(mean_int_ref, mean_ref)
+        assert torch.equal(std_int_ref, std_ref)
+
+
+def test_openpi_sample_mean_var_rejects_mismatched_schedule():
+    from rlinf.models.embodiment.openpi.sampling import rl_sampler
+
+    x_t = torch.randn((2, 4, 3), dtype=torch.bfloat16)
+    v_t = torch.randn((2, 4, 3), dtype=torch.bfloat16)
+
+    sched_fp32 = rl_sampler.prepare_sde_schedule(
+        5, noise_method="flow_sde", noise_level=0.3, device="cpu", dtype=torch.float32
+    )
+    with pytest.raises(ValueError, match="expected"):
+        rl_sampler.sample_mean_var(
+            x_t,
+            v_t,
+            0,
+            noise_method="flow_sde",
+            noise_level=0.3,
+            num_steps=5,
+            schedule=sched_fp32,
+        )
+
+    sched_3 = rl_sampler.prepare_sde_schedule(
+        3, noise_method="flow_sde", noise_level=0.3, device="cpu", dtype=torch.bfloat16
+    )
+    with pytest.raises(ValueError, match="expected"):
+        rl_sampler.sample_mean_var(
+            x_t,
+            v_t,
+            0,
+            noise_method="flow_sde",
+            noise_level=0.3,
+            num_steps=5,
+            schedule=sched_3,
+        )
+
+    sched_meta = rl_sampler.prepare_sde_schedule(
+        5, noise_method="flow_sde", noise_level=0.3, device="meta", dtype=torch.bfloat16
+    )
+    with pytest.raises(ValueError, match="expected"):
+        rl_sampler.sample_mean_var(
+            x_t,
+            v_t,
+            0,
+            noise_method="flow_sde",
+            noise_level=0.3,
+            num_steps=5,
+            schedule=sched_meta,
+        )
+
+    sched_bf16 = rl_sampler.prepare_sde_schedule(
+        5, noise_method="flow_sde", noise_level=0.3, device="cpu", dtype=torch.bfloat16
+    )
+    mean_ode, std_ode = rl_sampler.sample_mean_var(
+        x_t,
+        v_t,
+        0,
+        noise_method="flow_ode",
+        noise_level=0.3,
+        num_steps=5,
+        schedule=sched_bf16,
+    )
+    assert mean_ode.dtype == torch.bfloat16
+    assert torch.equal(std_ode, torch.zeros_like(x_t))
+
+
+def test_openpi_apply_output_transform_batched_numpy():
+    from rlinf.models.embodiment.openpi.transforms.apply import apply_output_transform
+
+    torch.manual_seed(7)
+    outputs = {
+        "actions": torch.randn((4, 8, 7), dtype=torch.bfloat16),
+        "state": torch.randn((4, 8), dtype=torch.float32),
+    }
+
+    def _transform(sample: dict) -> dict:
+        return {"actions": sample["actions"] * 2.0 + 1.0}
+
+    out = apply_output_transform(_transform, outputs, action_chunk=5)
+    expected = outputs["actions"].to(torch.float32).numpy()[:, :5] * 2.0 + 1.0
+    np.testing.assert_allclose(out["actions"].numpy(), expected, rtol=0.0, atol=0.0)
+
+
+def _build_real_tiny_pi0(
+    monkeypatch,
+    *,
+    pi05: bool,
+    pytorch_numerics: bool,
+    rl_cfg=None,
+    num_steps: int = 7,
+    seed: int = 11,
+):
+    from rlinf.models.embodiment.openpi.modules import gemma, siglip, utils
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    monkeypatch.setattr(gemma, "PALIGEMMA_VOCAB_SIZE", 32)
+    monkeypatch.setattr(utils, "_torch_compile_enabled", False)
+    monkeypatch.setattr(
+        siglip,
+        "_decode_variant",
+        lambda _variant: {
+            "width": 32,
+            "depth": 1,
+            "num_heads": 4,
+            "mlp_dim": 64,
+            "patch_size": (56, 56),
+        },
+    )
+    cfg = Pi0Config(
+        pi05=pi05,
+        dtype="float32",
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        action_dim=6,
+        action_horizon=4,
+        max_token_len=8,
+        pytorch_numerics=pytorch_numerics,
+    )
+    if rl_cfg is None:
+        m = Pi0(cfg, num_steps=num_steps)
+    else:
+        m = Pi0RL(
+            cfg,
+            num_steps=num_steps,
+            action_chunk=3,
+            action_env_dim=5,
+            rl_cfg=rl_cfg,
+        )
+    # Perturb every parameter away from zero-init (including RMSNorm's
+    # ada_modulation weights/biases) so Pi0.5 residual gates stay active.
+    gen = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for p in m.parameters():
+            p.add_(0.05 * torch.randn(p.shape, dtype=p.dtype, generator=gen))
+    m.eval()
+    return m
+
+
+def _make_openpi_obs(bsz: int, action_dim: int, *, seed: int = 23):
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
+
+    gen = torch.Generator().manual_seed(seed)
+    return openpi_model.Observation(
+        images={
+            "base_0_rgb": torch.randn(bsz, 224, 224, 3, generator=gen),
+            "left_wrist_0_rgb": torch.randn(bsz, 224, 224, 3, generator=gen),
+            "right_wrist_0_rgb": torch.randn(bsz, 224, 224, 3, generator=gen),
+        },
+        image_masks={
+            "base_0_rgb": torch.ones(bsz, dtype=torch.bool),
+            "left_wrist_0_rgb": (torch.arange(bsz) % 2 == 0),
+            "right_wrist_0_rgb": torch.zeros(bsz, dtype=torch.bool),
+        },
+        state=torch.randn(bsz, action_dim, generator=gen),
+        tokenized_prompt=torch.randint(0, 32, (bsz, 5), generator=gen),
+        tokenized_prompt_mask=torch.tensor(
+            [[True, True, True, False, False]] * bsz, dtype=torch.bool
+        ),
+    )
+
+
+@pytest.mark.parametrize("pi05", [True, False])
+@pytest.mark.parametrize("pytorch_numerics", [True, False])
+def test_openpi_sample_actions_eval_matches_uncached_euler(
+    monkeypatch, pi05: bool, pytorch_numerics: bool
+):
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
+
+    pi0 = _build_real_tiny_pi0(
+        monkeypatch, pi05=pi05, pytorch_numerics=pytorch_numerics, seed=11
+    )
+    bsz, num_steps = 2, 7
+    obs = _make_openpi_obs(bsz, pi0.action_dim, seed=17)
+    noise = torch.randn(
+        bsz,
+        pi0.action_horizon,
+        pi0.action_dim,
+        generator=torch.Generator().manual_seed(5),
+    )
+
+    # Reference: uncached Euler loop invoking embed_suffix on every step.
+    with torch.no_grad():
+        obs_pre = openpi_model.preprocess_observation(obs, train=False)
+        _, prefix_mask, kv_cache = pi0.build_prefix_cache(obs_pre)
+        x_ref = noise.clone()
+        dt = -1.0 / num_steps
+        t = 1.0
+        if pytorch_numerics:
+            t = torch.tensor(t, dtype=torch.float32)
+            dt = torch.tensor(dt, dtype=torch.float32)
+        while t >= -dt / 2:
+            t_tensor = (
+                t.expand(bsz)
+                if pytorch_numerics
+                else torch.full((bsz,), t, dtype=torch.float32)
+            )
+            suffix_out = pi0.run_suffix(obs_pre, x_ref, t_tensor, kv_cache, prefix_mask)
+            x_ref = x_ref + dt * pi0.velocity_from_suffix(suffix_out)
+            t = t + dt
+
+        embed_suffix_calls = 0
+        orig_embed_suffix = pi0.embed_suffix
+
+        def _counting_embed_suffix(*args, **kwargs):
+            nonlocal embed_suffix_calls
+            embed_suffix_calls += 1
+            return orig_embed_suffix(*args, **kwargs)
+
+        monkeypatch.setattr(pi0, "embed_suffix", _counting_embed_suffix)
+        x_fast = pi0.sample_actions(obs, num_steps=num_steps, noise=noise.clone())
+        if pi05:
+            assert embed_suffix_calls == 0
+        else:
+            assert embed_suffix_calls == num_steps
+
+        # Verify run_suffix contract: t_tensor=None works with cached_adarms_cond
+        # alone (without suffix_context), suffix_context works cleanly,
+        # pi05=False rejects cached_adarms_cond, and t_tensor=None without
+        # cached_adarms_cond raises ValueError with expected/found details.
+        out_uncached = pi0.run_suffix(
+            obs_pre,
+            noise.clone(),
+            torch.ones(bsz),
+            kv_cache,
+            prefix_mask,
+        )
+        out_ctx = pi0.run_suffix(
+            obs_pre,
+            noise.clone(),
+            torch.ones(bsz),
+            kv_cache,
+            prefix_mask,
+            suffix_context=pi0.prepare_suffix_context(prefix_mask),
+        )
+        torch.testing.assert_close(out_ctx, out_uncached, rtol=1e-5, atol=1e-5)
+        if pi05:
+            cond = pi0.compute_adarms_cond_schedule(torch.tensor([1.0]))
+            out_cached_only = pi0.run_suffix(
+                obs_pre,
+                noise.clone(),
+                None,
+                kv_cache,
+                prefix_mask,
+                cached_adarms_cond=cond.expand(bsz, -1),
+            )
+            torch.testing.assert_close(
+                out_cached_only, out_uncached, rtol=1e-5, atol=1e-5
+            )
+        else:
+            with pytest.raises(ValueError, match="pi05=False"):
+                pi0.run_suffix(
+                    obs_pre,
+                    noise.clone(),
+                    torch.ones(bsz),
+                    kv_cache,
+                    prefix_mask,
+                    cached_adarms_cond=torch.zeros(
+                        bsz, pi0.action_in_proj.out_features
+                    ),
+                )
+        with pytest.raises(ValueError, match=f"pi05={pi05}"):
+            pi0.run_suffix(obs_pre, noise.clone(), None, kv_cache, prefix_mask)
+
+    torch.testing.assert_close(x_fast, x_ref, rtol=1e-5, atol=1e-5)
+
+
+def test_openpi_embed_prefix_batched_siglip_matches_per_camera(monkeypatch):
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
+
+    pi0 = _build_real_tiny_pi0(monkeypatch, pi05=True, pytorch_numerics=False, seed=19)
+    bsz = 2
+    obs_same = _make_openpi_obs(bsz, pi0.action_dim, seed=29)
+    call_batches: list[int] = []
+    hook = pi0.img.register_forward_pre_hook(
+        lambda _mod, args: call_batches.append(args[0].shape[0])
+    )
+    try:
+        # 1. Forward + backward parity on real SigLIPViT.
+        pi0.zero_grad()
+        tokens_batched, mask_batched, ar_batched = pi0.embed_prefix(obs_same)
+        assert call_batches == [3 * bsz]
+        loss_batched = tokens_batched.pow(2).mean()
+        loss_batched.backward()
+        batched_grads = {
+            n: p.grad.detach().clone()
+            for n, p in pi0.img.named_parameters()
+            if p.grad is not None
+        }
+
+        pi0.zero_grad()
+        per_cam_tokens = [
+            pi0.img(obs_same.images[k])[0] for k in openpi_model.IMAGE_KEYS
+        ]
+        per_cam_tokens.append(pi0.llm.embed(obs_same.tokenized_prompt))
+        expected_tokens = torch.cat(per_cam_tokens, dim=1)
+        expected_tokens.pow(2).mean().backward()
+        torch.testing.assert_close(
+            tokens_batched.detach(), expected_tokens.detach(), rtol=1e-5, atol=1e-5
+        )
+        for name, grad_batched in batched_grads.items():
+            ref_grad = dict(pi0.img.named_parameters())[name].grad
+            torch.testing.assert_close(grad_batched, ref_grad, rtol=1e-4, atol=1e-4)
+        assert mask_batched.shape == tokens_batched.shape[:2]
+        assert ar_batched.shape == (tokens_batched.shape[1],)
+        assert not ar_batched.any()
+
+        # 2. Mismatched camera dtypes fall back cleanly to per-camera calls.
+        obs_mixed = openpi_model.Observation(
+            images={
+                "base_0_rgb": torch.randn(bsz, 224, 224, 3, dtype=torch.float32),
+                "left_wrist_0_rgb": torch.randn(bsz, 224, 224, 3, dtype=torch.bfloat16),
+            },
+            image_masks={
+                "base_0_rgb": torch.ones(bsz, dtype=torch.bool),
+                "left_wrist_0_rgb": torch.ones(bsz, dtype=torch.bool),
+            },
+            state=torch.randn(bsz, pi0.action_dim),
+            tokenized_prompt=torch.randint(0, 32, (bsz, 4)),
+            tokenized_prompt_mask=torch.ones(bsz, 4, dtype=torch.bool),
+        )
+        call_batches.clear()
+        with torch.no_grad():
+            tokens_mixed, _, _ = pi0.embed_prefix(obs_mixed)
+        assert call_batches == [bsz, bsz]
+        assert tokens_mixed.shape[0] == bsz
+
+        # 3. Empty batch (B=0) handles all cameras without split errors.
+        obs_empty = openpi_model.Observation(
+            images={
+                "base_0_rgb": torch.empty(0, 224, 224, 3),
+                "left_wrist_0_rgb": torch.empty(0, 224, 224, 3),
+                "right_wrist_0_rgb": torch.empty(0, 224, 224, 3),
+            },
+            image_masks={
+                "base_0_rgb": torch.empty(0, dtype=torch.bool),
+                "left_wrist_0_rgb": torch.empty(0, dtype=torch.bool),
+                "right_wrist_0_rgb": torch.empty(0, dtype=torch.bool),
+            },
+            state=torch.empty(0, pi0.action_dim),
+            tokenized_prompt=torch.empty(0, 4, dtype=torch.long),
+            tokenized_prompt_mask=torch.empty(0, 4, dtype=torch.bool),
+        )
+        with torch.no_grad():
+            tokens_empty, mask_empty, _ = pi0.embed_prefix(obs_empty)
+        assert tokens_empty.shape[0] == 0
+        assert mask_empty.shape == tokens_empty.shape[:2]
+    finally:
+        hook.remove()
+
+
+@pytest.mark.parametrize(
+    ("pi05", "joint_logprob", "is_nft", "rl_mode", "noise_method", "noise_level"),
+    [
+        (True, False, False, "default", "flow_sde", 0.3),
+        (True, True, False, "default", "flow_sde", 0.3),
+        (False, False, False, "default", "flow_sde", 0.3),
+        (True, False, True, "default", "flow_cps", 0.4),
+        (True, False, False, "art", "flow_ode", 0.0),
+        (True, False, False, "default", "flow_noise", 0.0),
+    ],
+)
+def test_openpi_pi0_rl_predict_train_matches_uncached_and_actor_replay(
+    monkeypatch,
+    pi05: bool,
+    joint_logprob: bool,
+    is_nft: bool,
+    rl_mode: str,
+    noise_method: str,
+    noise_level: float,
+):
+    import random
+
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
+    from rlinf.models.embodiment.openpi.sampling import rl_sampler
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RLConfig
+
+    rl_cfg = Pi0RLConfig(
+        noise_method=noise_method,
+        noise_level=noise_level,
+        joint_logprob=joint_logprob,
+        is_nft=is_nft,
+        rl_mode=rl_mode,
+    )
+    model = _build_real_tiny_pi0(
+        monkeypatch,
+        pi05=pi05,
+        pytorch_numerics=False,
+        rl_cfg=rl_cfg,
+        num_steps=4,
+        seed=37,
+    )
+    monkeypatch.setattr(
+        model,
+        "decode_actions",
+        lambda x_0, _state, env_name=None: x_0[
+            :, : model.action_chunk, : model.action_env_dim
+        ],
+    )
+
+    bsz = 2
+    obs = _make_openpi_obs(bsz, model.action_dim, seed=41)
+    noise = torch.randn(
+        bsz,
+        model.action_horizon,
+        model.action_dim,
+        generator=torch.Generator().manual_seed(9),
+    )
+
+    with torch.no_grad():
+        random.seed(123)
+        torch.manual_seed(456)
+        actions, res = model._predict_train(
+            obs,
+            noise=noise.clone(),
+            rng=torch.Generator().manual_seed(77),
+            compute_values=False,
+        )
+
+        # Reference uncached rollout mirroring main (no schedule / no cached suffix context).
+        random.seed(123)
+        torch.manual_seed(456)
+        rng_ref = torch.Generator().manual_seed(77)
+        obs_pre = openpi_model.preprocess_observation(obs, train=False)
+        _, prefix_mask, kv_cache = model.build_prefix_cache(obs_pre)
+        all_noisy = bool(joint_logprob or is_nft or rl_mode == "art")
+        chosen = 0 if all_noisy else random.randint(0, model.num_steps - 1)
+        timesteps = rl_sampler.get_timesteps(model.num_steps, model.device)
+        x_t = noise.clone()
+        ref_chains = [x_t]
+        ref_log_probs = []
+        if joint_logprob:
+            ref_log_probs.append(
+                rl_sampler.gaussian_logprob(
+                    x_t, torch.zeros_like(x_t), torch.ones_like(x_t)
+                )
+            )
+        for idx in range(model.num_steps):
+            method = noise_method if (all_noisy or idx == chosen) else "flow_ode"
+            t_tensor = torch.full(
+                (bsz,), float(timesteps[idx].item()), dtype=torch.float32
+            )
+            suffix_act = model.run_suffix(obs_pre, x_t, t_tensor, kv_cache, prefix_mask)
+            v_t = model.velocity_from_suffix(suffix_act).to(torch.float32)
+            noise_std = (
+                model.noise_head(suffix_act).to(torch.float32)
+                if method == "flow_noise"
+                else None
+            )
+            idx_t = torch.full((bsz,), idx, dtype=torch.long)
+            mean, std = rl_sampler.sample_mean_var(
+                x_t.to(torch.float32),
+                v_t,
+                idx_t,
+                noise_method=method,
+                noise_level=noise_level,
+                num_steps=model.num_steps,
+                noise_std=noise_std,
+            )
+            step_noise = torch.randn(x_t.shape, dtype=torch.float32, generator=rng_ref)
+            x_t = mean + step_noise * std
+            ref_log_probs.append(rl_sampler.gaussian_logprob(x_t, mean, std))
+            ref_chains.append(x_t)
+
+        ref_chains_t = torch.stack(ref_chains, dim=1)
+        ref_lp_stack = torch.stack(ref_log_probs, dim=1)[
+            :, :, : model.action_chunk, : model.action_env_dim
+        ]
+        ref_lp = (
+            ref_lp_stack.mean(dim=1) if joint_logprob else ref_lp_stack[:, chosen]
+        ).float()
+        torch.testing.assert_close(
+            res["forward_inputs"]["chains"], ref_chains_t, rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(res["prev_logprobs"], ref_lp, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(
+            actions,
+            x_t[:, : model.action_chunk, : model.action_env_dim],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # Actor default_forward replay parity on the stored chain.
+        fwd_inputs = dict(res["forward_inputs"])
+        fwd_inputs["obs_state"] = obs.state
+        for key in openpi_model.IMAGE_KEYS:
+            fwd_inputs[f"obs_image__{key}"] = obs.images[key]
+            fwd_inputs[f"obs_image_mask__{key}"] = obs.image_masks[key]
+        replay = model.default_forward(fwd_inputs, compute_values=False)
+        torch.testing.assert_close(
+            res["prev_logprobs"], replay["logprobs"], rtol=1e-5, atol=1e-5
+        )

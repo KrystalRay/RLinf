@@ -172,21 +172,32 @@ class EnvIO:
     def _observation_dict_to_device(self, processed: dict) -> Observation:
         """Convert a per-key dict into a device-resident Observation."""
         device = self.device
+        non_block = device.type != "cpu"
         if self._config.pytorch_numerics:
             from torch.utils._pytree import tree_map
 
             processed = tree_map(
-                lambda x: x.to(device) if isinstance(x, torch.Tensor) else x, processed
+                lambda x: (
+                    x.to(device, non_blocking=non_block)
+                    if isinstance(x, torch.Tensor) and x.device != device
+                    else x
+                ),
+                processed,
             )
         obs = Observation.from_dict(processed)
 
         def _move(x):
-            return x.to(device) if isinstance(x, torch.Tensor) else x
+            return (
+                x.to(device, non_blocking=non_block)
+                if isinstance(x, torch.Tensor) and x.device != device
+                else x
+            )
 
         def _move_state(x):
             return (
-                x.to(device=device, dtype=torch.float32)
+                x.to(device=device, dtype=torch.float32, non_blocking=non_block)
                 if isinstance(x, torch.Tensor)
+                and (x.device != device or x.dtype != torch.float32)
                 else x
             )
 
